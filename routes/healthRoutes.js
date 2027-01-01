@@ -107,18 +107,20 @@ router.get('/status', async (req, res) => {
 });
 
 /**
- * 手动/外部客户端（如 MacroDroid）直接上报心率/血氧
+ * 手动/外部客户端（如 MacroDroid）直接上报心率/血氧/压力/步数
  * POST /api/health
- * Body: { secret, heartRate?, spo2?, timestamp?, device? }
+ * Body: { secret, heartRate?, spo2?, stress?, steps?, timestamp?, device? }
  */
 router.post('/', async (req, res) => {
     if (!verifySecret(req, res)) return;
 
     try {
-        const { heartRate, spo2, timestamp, device } = req.body || {};
+        const { heartRate, spo2, stress, steps, timestamp, device } = req.body || {};
         const result = await healthRecorder.recordManual({
             heartRate,
             spo2,
+            stress,
+            steps,
             timestamp,
             device: device || '',
             source: 'manual'

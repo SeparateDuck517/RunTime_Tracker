@@ -1,4 +1,4 @@
-// services/HuaweiHealthSync.js - 华为运动健康云端定时同步服务（心率 type=7 & 血氧 type=16）
+// services/HuaweiHealthSync.js - 华为运动健康云端定时同步服务（心率 type=7、压力 type=11、血氧 type=16、步数）
 const crypto = require('crypto');
 const { HuaweiAuthToken } = require('./HealthRecorder');
 
@@ -51,7 +51,7 @@ class HuaweiHealthSync {
         this.isSyncing = false;
         this.lastSyncAt = null;
         this.lastError = null;
-        this.lastSyncedCounts = { heartRate: 0, spo2: 0 };
+        this.lastSyncedCounts = { heartRate: 0, spo2: 0, stress: 0, steps: 0 };
         this.configured = false;
     }
 
@@ -241,9 +241,6 @@ class HuaweiHealthSync {
         return doc;
     }
 
-    /**
-     * 使用浏览器 OAuth 回调里的 authorizationCode 换取并保存 Token
-     */
     async exchangeCode(rawCode) {
         const code = this.extractCode(rawCode);
         if (!code) {
@@ -367,6 +364,19 @@ class HuaweiHealthSync {
                             const n = Number(sp.value);
                             if (Number.isFinite(n) && n > 0) val = n;
                         }
+                    } else if (metric === 'stress') {
+                        if (typeof sp.value === 'string' && sp.value.trim().startsWith('{')) {
+                            try {
+                                const parsed = JSON.parse(sp.value);
+                                const n = Number(parsed.score ?? parsed.value);
+                                if (Number.isFinite(n) && n > 0) val = n;
+                            } catch (_) {
+                                // ignore malformed sample
+                            }
+                        } else {
+                            const n = Number(sp.value);
+                            if (Number.isFinite(n) && n > 0) val = n;
+                        }
                     }
 
                     if (val !== null) {
@@ -382,6 +392,47 @@ class HuaweiHealthSync {
             }
         }
         return samples;
+    }
+
+    /**
+     * 将 getSportsDataByTime 返回的分钟级步数按天汇总为 24 小时数组（同一分钟多设备去重取最大值）
+     */
+    _extractHourlyStepsByDay(resp) {
+        const dataMap = resp && typeof resp.data === 'object' ? resp.data : {};
+        // key: minuteEpoch -> { dateStr, hour, steps }
+        const perMinute = new Map();
+
+        for (const rows of Object.values(dataMap)) {
+            if (!Array.isArray(rows)) continue;
+            for (const rec of rows) {
+                if (!rec) continue;
+                const startMs = Number(rec.startTime);
+                if (!Number.isFinite(startMs) || startMs <= 0) continue;
+                const basic = Array.isArray(rec.sportBasicInfos) ? rec.sportBasicInfos[0] : null;
+                const steps = Number(basic?.steps || 0);
+                if (!Number.isFinite(steps) || steps <= 0) continue;
+
+                const minuteKey = Math.floor(startMs / 60000);
+                const prev = perMinute.get(minuteKey);
+                if (!prev || steps > prev.steps) {
+                    const ts = new Date(startMs);
+                    const { dateStr } = this.healthRecorder.getDayInfo(ts);
+                    const hour = this.healthRecorder.getLocalHour(ts);
+                    perMinute.set(minuteKey, { dateStr, hour, steps });
+                }
+            }
+        }
+
+        const hourlyByDay = new Map();
+        for (const entry of perMinute.values()) {
+            if (!hourlyByDay.has(entry.dateStr)) {
+                hourlyByDay.set(entry.dateStr, Array(24).fill(0));
+            }
+            if (entry.hour >= 0 && entry.hour < 24) {
+                hourlyByDay.get(entry.dateStr)[entry.hour] += Math.round(entry.steps);
+            }
+        }
+        return hourlyByDay;
     }
 
     /**
@@ -401,7 +452,6 @@ class HuaweiHealthSync {
 
             doc = await this._ensureValidToken(doc);
 
-            // 首次或设备名为空时查询绑定穿戴设备名称
             if (!doc.deviceName) {
                 try {
                     const bindResp = await this._dataPost(doc, '/profile/device/getBindDevice', {});
@@ -423,11 +473,11 @@ class HuaweiHealthSync {
             const startInfo = this.healthRecorder.getDayInfo(startDate);
             const endInfo = this.healthRecorder.getDayInfo(now);
 
-            const [statResp, hrDataResp, spo2DataResp] = await Promise.all([
+            const [statResp, hrDataResp, stressDataResp, spo2DataResp, sportsStatResp, sportsDetailResp] = await Promise.all([
                 this._dataPost(doc, '/dataQuery/health/getHealthStat', {
                     startTime: startInfo.dateInt,
                     endTime: endInfo.dateInt,
-                    types: [7, 16],
+                    types: [7, 11, 16],
                     deviceCode: 0,
                     dataSource: 2
                 }),
@@ -441,22 +491,43 @@ class HuaweiHealthSync {
                 this._dataPost(doc, '/dataQuery/health/getHealthData', {
                     startTime: startInfo.dateInt,
                     endTime: endInfo.dateInt,
+                    type: 11,
+                    queryType: 1,
+                    dataType: 2
+                }),
+                this._dataPost(doc, '/dataQuery/health/getHealthData', {
+                    startTime: startInfo.dateInt,
+                    endTime: endInfo.dateInt,
                     type: 16,
                     queryType: 1,
                     dataType: 2
+                }),
+                this._dataPost(doc, '/dataQuery/sport/v2/getSportsStat', {
+                    startTime: startInfo.dateInt,
+                    endTime: endInfo.dateInt,
+                    dataSource: 2
+                }),
+                this._dataPost(doc, '/dataQuery/sport/getSportsDataByTime', {
+                    startTime: startInfo.dateInt,
+                    endTime: endInfo.dateInt,
+                    queryType: 1,
+                    dataType: 2,
+                    sportTypes: [1, 2, 4, 5]
                 })
             ]);
 
             const deviceName = doc.deviceName || 'HUAWEI Watch';
             const hrSamples = this._extractSamplesFromHealthData(hrDataResp, 'heart_rate', deviceName);
+            const stressSamples = this._extractSamplesFromHealthData(stressDataResp, 'stress', deviceName);
             const spo2Samples = this._extractSamplesFromHealthData(spo2DataResp, 'spo2', deviceName);
+            const hourlyStepsByDay = this._extractHourlyStepsByDay(sportsDetailResp);
 
-            const [hrWrite, spo2Write] = await Promise.all([
+            const [hrWrite, stressWrite, spo2Write] = await Promise.all([
                 this.healthRecorder.recordSamples(hrSamples),
+                this.healthRecorder.recordSamples(stressSamples),
                 this.healthRecorder.recordSamples(spo2Samples)
             ]);
 
-            // 解析每日云端统计并与采样点合并
             const dailyCloudMap = new Map();
             const ensureDay = (recordDay) => {
                 const info = this.healthRecorder.getDayInfo(Number(recordDay));
@@ -479,6 +550,20 @@ class HuaweiHealthSync {
                 };
             }
 
+            for (const row of (statResp.stressTotal || [])) {
+                if (!row || !row.recordDay || !row.stressBasic) continue;
+                const b = row.stressBasic;
+                const bucket = ensureDay(row.recordDay);
+                bucket.stress = {
+                    latest: b.lastScore > 0 ? b.lastScore : null,
+                    latestTime: row.generateTime > 0 ? new Date(row.generateTime) : null,
+                    max: b.maxScore > 0 ? b.maxScore : null,
+                    min: b.minScore > 0 ? b.minScore : null,
+                    avg: b.meanScore > 0 ? b.meanScore : null,
+                    count: b.measureCount > 0 ? b.measureCount : 0
+                };
+            }
+
             for (const row of (statResp.bloodOxygenSaturationTotal || [])) {
                 if (!row || !row.recordDay || !row.bloodOxygenSaturationBasic) continue;
                 const b = row.bloodOxygenSaturationBasic;
@@ -492,7 +577,55 @@ class HuaweiHealthSync {
                 };
             }
 
-            for (const dateStr of new Set([...(hrWrite.touchedDates || []), ...(spo2Write.touchedDates || []), ...dailyCloudMap.keys()])) {
+            // 优先采纳 sportType === 0 的每日步数汇总（与华为运动健康首页圆环一致）
+            let latestStepsToday = 0;
+            for (const row of (sportsStatResp.sportStat || [])) {
+                if (!row || !row.recordDay) continue;
+                const info = this.healthRecorder.getDayInfo(Number(row.recordDay));
+                const bucket = ensureDay(row.recordDay);
+                const isTotalRow = row.sportType === 0 || row.sportType === '0';
+                if (bucket.steps && !isTotalRow) continue;
+
+                const basic = row.sportBasicInfo || {};
+                const goalBasic = row.goalAchieveBasic || {};
+                const stepsTotal = Number(basic.steps);
+                const distanceMeters = Number(basic.distance);
+                const calorieMilli = Number(basic.calorie);
+                const goalVal = Number(goalBasic.stepGoalValueStat);
+                const updatedMs = Number(row.version || row.activeHourBasic?.generateTime || 0);
+
+                bucket.steps = {
+                    total: Number.isFinite(stepsTotal) && stepsTotal >= 0 ? stepsTotal : null,
+                    goal: Number.isFinite(goalVal) && goalVal > 0 ? goalVal : null,
+                    distanceMeters: Number.isFinite(distanceMeters) && distanceMeters >= 0 ? distanceMeters : null,
+                    caloriesKcal: Number.isFinite(calorieMilli) && calorieMilli >= 0 ? Math.round((calorieMilli / 1000) * 10) / 10 : null,
+                    hourly: hourlyStepsByDay.get(info.dateStr) || null,
+                    updatedAt: updatedMs > 1e12 ? new Date(updatedMs) : new Date()
+                };
+                if (info.dateStr === endInfo.dateStr && bucket.steps.total != null) {
+                    latestStepsToday = bucket.steps.total;
+                }
+            }
+
+            for (const [dateStr, hourly] of hourlyStepsByDay.entries()) {
+                if (!dailyCloudMap.has(dateStr)) {
+                    dailyCloudMap.set(dateStr, { device: deviceName });
+                }
+                const bucket = dailyCloudMap.get(dateStr);
+                if (!bucket.steps) {
+                    bucket.steps = { hourly, updatedAt: new Date() };
+                } else if (!bucket.steps.hourly) {
+                    bucket.steps.hourly = hourly;
+                }
+            }
+
+            const allDates = new Set([
+                ...(hrWrite.touchedDates || []),
+                ...(stressWrite.touchedDates || []),
+                ...(spo2Write.touchedDates || []),
+                ...dailyCloudMap.keys()
+            ]);
+            for (const dateStr of allDates) {
                 await this.healthRecorder.recomputeDailySummary(dateStr, dailyCloudMap.get(dateStr) || { device: deviceName });
             }
 
@@ -500,16 +633,20 @@ class HuaweiHealthSync {
             this.lastError = null;
             this.lastSyncedCounts = {
                 heartRate: hrSamples.length,
-                spo2: spo2Samples.length
+                spo2: spo2Samples.length,
+                stress: stressSamples.length,
+                steps: latestStepsToday
             };
 
-            console.log(`[HuaweiHealthSync] 同步完成: 心率 ${hrSamples.length} 条, 血氧 ${spo2Samples.length} 条 (设备: ${deviceName})`);
+            console.log(`[HuaweiHealthSync] 同步完成: 心率 ${hrSamples.length} 条, 血氧 ${spo2Samples.length} 条, 压力 ${stressSamples.length} 条, 今日步数 ${latestStepsToday} (设备: ${deviceName})`);
             return {
                 success: true,
                 device: deviceName,
                 syncedAt: this.lastSyncAt,
                 heartRatePoints: hrSamples.length,
-                spo2Points: spo2Samples.length
+                spo2Points: spo2Samples.length,
+                stressPoints: stressSamples.length,
+                todaySteps: latestStepsToday
             };
         } catch (err) {
             this.lastError = err.message;
@@ -564,7 +701,6 @@ class HuaweiHealthSync {
         this.stop();
         console.log(`[HuaweiHealthSync] 定时同步已启动，间隔 ${this.intervalMinutes} 分钟 (${this.region})`);
 
-        // 启动后延迟 5 秒执行首次同步，避开冷启动竞争
         this.startupTimer = setTimeout(() => {
             this.syncNow({ days: 2 }).catch(() => {});
         }, 5000);

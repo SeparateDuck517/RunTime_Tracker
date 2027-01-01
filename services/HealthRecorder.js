@@ -1,9 +1,9 @@
-// services/HealthRecorder.js - 心率与血氧记录、存储与统计查询模块
+// services/HealthRecorder.js - 心率、血氧、压力与步数记录、存储与统计查询模块
 const { mongoose } = require('../index');
 const DateRangeHelper = require('../utils/DateRange');
 
 const healthSampleSchema = new mongoose.Schema({
-    metric: { type: String, required: true, enum: ['heart_rate', 'spo2'] },
+    metric: { type: String, required: true, enum: ['heart_rate', 'spo2', 'stress'] },
     timestamp: { type: Date, required: true },
     date: { type: Date, required: true }, // 本地时区日期零点对应的 UTC 时间
     value: { type: Number, required: true },
@@ -34,6 +34,22 @@ const healthDailySummarySchema = new mongoose.Schema({
         min: { type: Number, default: null },
         avg: { type: Number, default: null },
         count: { type: Number, default: 0 }
+    },
+    stress: {
+        latest: { type: Number, default: null },
+        latestTime: { type: Date, default: null },
+        max: { type: Number, default: null },
+        min: { type: Number, default: null },
+        avg: { type: Number, default: null },
+        count: { type: Number, default: 0 }
+    },
+    steps: {
+        total: { type: Number, default: null },
+        goal: { type: Number, default: null },
+        distanceMeters: { type: Number, default: null },
+        caloriesKcal: { type: Number, default: null },
+        hourly: { type: [Number], default: () => Array(24).fill(0) },
+        updatedAt: { type: Date, default: null }
     },
     updatedAt: { type: Date, default: Date.now }
 });
@@ -118,7 +134,7 @@ class HealthRecorder {
 
     /**
      * 批量幂等写入采样点
-     * @param {Array<{metric: 'heart_rate'|'spo2', timestamp: Date|number, value: number, device?: string, source?: string}>} samples
+     * @param {Array<{metric: 'heart_rate'|'spo2'|'stress', timestamp: Date|number, value: number, device?: string, source?: string}>} samples
      */
     async recordSamples(samples) {
         if (!Array.isArray(samples) || samples.length === 0) {
@@ -129,11 +145,12 @@ class HealthRecorder {
         const touchedDates = new Set();
 
         for (const item of samples) {
-            if (!item || (item.metric !== 'heart_rate' && item.metric !== 'spo2')) continue;
+            if (!item || !['heart_rate', 'spo2', 'stress'].includes(item.metric)) continue;
             const value = Number(item.value);
             if (!Number.isFinite(value)) continue;
             if (item.metric === 'heart_rate' && (value < 25 || value > 240)) continue;
             if (item.metric === 'spo2' && (value < 50 || value > 100)) continue;
+            if (item.metric === 'stress' && (value < 1 || value > 100)) continue;
 
             const ts = item.timestamp instanceof Date ? item.timestamp : new Date(item.timestamp);
             if (isNaN(ts.getTime())) continue;
@@ -173,19 +190,23 @@ class HealthRecorder {
     /**
      * 单次上报（支持外部客户端 / MacroDroid POST 推送）
      */
-    async recordManual({ heartRate, spo2, timestamp, device = '', source = 'manual' }) {
+    async recordManual({ heartRate, spo2, stress, steps, timestamp, device = '', source = 'manual' }) {
         const ts = timestamp ? new Date(timestamp) : new Date();
         if (isNaN(ts.getTime())) {
             throw new Error('Invalid timestamp');
         }
 
         const batch = [];
+        const cloudPatch = { device };
+        let recordedCount = 0;
+
         if (heartRate !== undefined && heartRate !== null && heartRate !== '') {
             const hr = Number(heartRate);
             if (!Number.isFinite(hr) || hr < 25 || hr > 240) {
                 throw new Error('heartRate must be between 25 and 240');
             }
             batch.push({ metric: 'heart_rate', timestamp: ts, value: hr, device, source });
+            recordedCount++;
         }
 
         if (spo2 !== undefined && spo2 !== null && spo2 !== '') {
@@ -194,18 +215,37 @@ class HealthRecorder {
                 throw new Error('spo2 must be between 50 and 100');
             }
             batch.push({ metric: 'spo2', timestamp: ts, value: sp, device, source });
+            recordedCount++;
         }
 
-        if (batch.length === 0) {
-            throw new Error('At least one of heartRate or spo2 is required');
+        if (stress !== undefined && stress !== null && stress !== '') {
+            const st = Number(stress);
+            if (!Number.isFinite(st) || st < 1 || st > 100) {
+                throw new Error('stress must be between 1 and 100');
+            }
+            batch.push({ metric: 'stress', timestamp: ts, value: st, device, source });
+            recordedCount++;
         }
 
-        const writeResult = await this.recordSamples(batch);
+        if (steps !== undefined && steps !== null && steps !== '') {
+            const stepVal = Number(steps);
+            if (!Number.isFinite(stepVal) || stepVal < 0 || stepVal > 300000) {
+                throw new Error('steps must be between 0 and 300000');
+            }
+            cloudPatch.steps = { total: Math.round(stepVal), updatedAt: ts };
+            recordedCount++;
+        }
+
+        if (recordedCount === 0) {
+            throw new Error('At least one of heartRate, spo2, stress, or steps is required');
+        }
+
+        const writeResult = batch.length > 0 ? await this.recordSamples(batch) : { upserted: 0, modified: 0, total: 0 };
         const { dateStr } = this.getDayInfo(ts);
-        await this.recomputeDailySummary(dateStr, { device });
+        await this.recomputeDailySummary(dateStr, cloudPatch);
 
         return {
-            recorded: batch.length,
+            recorded: recordedCount,
             date: dateStr,
             timestamp: ts,
             writeResult
@@ -218,13 +258,14 @@ class HealthRecorder {
     async recomputeDailySummary(dateInput, cloudStats = {}) {
         const { dateStr, dayStartUtc } = this.getDayInfo(dateInput);
 
-        const [hrSamples, spo2Samples, existing] = await Promise.all([
+        const [hrSamples, spo2Samples, stressSamples, existing] = await Promise.all([
             HealthSample.find({ metric: 'heart_rate', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
             HealthSample.find({ metric: 'spo2', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
+            HealthSample.find({ metric: 'stress', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
             HealthDailySummary.findOne({ date: dayStartUtc }).lean()
         ]);
 
-        const summarize = (samples, cloudPart, prevPart) => {
+        const summarize = (samples, cloudPart, prevPart, includeResting = false) => {
             const cloud = cloudPart || {};
             const prev = prevPart || {};
             const count = samples.length;
@@ -249,7 +290,6 @@ class HealthRecorder {
                 latestTime = samples[count - 1].timestamp;
             }
 
-            // 如果云端统计有更新的时间点，优先采纳较新的最新值
             if (cloud.latest != null && cloud.latest > 0) {
                 const cloudTs = cloud.latestTime ? new Date(cloud.latestTime) : null;
                 if (!latestTime || (cloudTs && cloudTs.getTime() >= new Date(latestTime).getTime())) {
@@ -274,23 +314,45 @@ class HealthRecorder {
                 max: max !== null ? Math.round(max * 10) / 10 : (prev.max ?? null),
                 min: min !== null ? Math.round(min * 10) / 10 : (prev.min ?? null),
                 avg: avg !== null ? avg : (prev.avg ?? null),
-                count: count || prev.count || 0
+                count: count || cloud.count || prev.count || 0
             };
 
-            if (cloud.resting != null && cloud.resting > 0) {
-                result.resting = Math.round(Number(cloud.resting) * 10) / 10;
-            } else if (prev.resting != null) {
-                result.resting = prev.resting;
-            } else {
-                result.resting = null;
+            if (includeResting) {
+                if (cloud.resting != null && cloud.resting > 0) {
+                    result.resting = Math.round(Number(cloud.resting) * 10) / 10;
+                } else if (prev.resting != null) {
+                    result.resting = prev.resting;
+                } else {
+                    result.resting = null;
+                }
             }
 
             return result;
         };
 
-        const heartRate = summarize(hrSamples, cloudStats.heartRate, existing?.heartRate);
-        const spo2 = summarize(spo2Samples, cloudStats.spo2, existing?.spo2);
-        delete spo2.resting;
+        const heartRate = summarize(hrSamples, cloudStats.heartRate, existing?.heartRate, true);
+        const spo2 = summarize(spo2Samples, cloudStats.spo2, existing?.spo2, false);
+        const stress = summarize(stressSamples, cloudStats.stress, existing?.stress, false);
+
+        const prevSteps = existing?.steps || {};
+        const cloudSteps = cloudStats.steps || {};
+        const hourlyFromCloud = Array.isArray(cloudSteps.hourly) && cloudSteps.hourly.length === 24
+            ? cloudSteps.hourly.map(v => Math.max(0, Math.round(Number(v) || 0)))
+            : null;
+        const hourlyPrev = Array.isArray(prevSteps.hourly) && prevSteps.hourly.length === 24
+            ? prevSteps.hourly
+            : Array(24).fill(0);
+        const hourlySteps = hourlyFromCloud || hourlyPrev;
+        const hourlySum = hourlySteps.reduce((a, b) => a + b, 0);
+
+        const steps = {
+            total: cloudSteps.total != null ? Math.round(Number(cloudSteps.total)) : (prevSteps.total ?? (hourlySum > 0 ? hourlySum : null)),
+            goal: cloudSteps.goal != null && cloudSteps.goal > 0 ? Math.round(Number(cloudSteps.goal)) : (prevSteps.goal ?? null),
+            distanceMeters: cloudSteps.distanceMeters != null ? Math.round(Number(cloudSteps.distanceMeters)) : (prevSteps.distanceMeters ?? null),
+            caloriesKcal: cloudSteps.caloriesKcal != null ? Math.round(Number(cloudSteps.caloriesKcal) * 10) / 10 : (prevSteps.caloriesKcal ?? null),
+            hourly: hourlySteps,
+            updatedAt: cloudSteps.updatedAt ? new Date(cloudSteps.updatedAt) : (prevSteps.updatedAt || null)
+        };
 
         const device = cloudStats.device || existing?.device || '';
 
@@ -303,6 +365,8 @@ class HealthRecorder {
                     device,
                     heartRate,
                     spo2,
+                    stress,
+                    steps,
                     updatedAt: new Date()
                 }
             },
@@ -313,14 +377,15 @@ class HealthRecorder {
     }
 
     /**
-     * 获取最新实时心率与血氧状态
+     * 获取最新实时心率、血氧、压力与步数状态
      */
     async getLatest(syncMeta = {}) {
         const { dateStr: todayStr, dayStartUtc: todayStart } = this.getDayInfo(new Date());
 
-        const [latestHrSample, latestSpo2Sample, todaySummary, tokenDoc] = await Promise.all([
+        const [latestHrSample, latestSpo2Sample, latestStressSample, todaySummary, tokenDoc] = await Promise.all([
             HealthSample.findOne({ metric: 'heart_rate' }).sort({ timestamp: -1 }).lean(),
             HealthSample.findOne({ metric: 'spo2' }).sort({ timestamp: -1 }).lean(),
+            HealthSample.findOne({ metric: 'stress' }).sort({ timestamp: -1 }).lean(),
             HealthDailySummary.findOne({ date: todayStart }).lean(),
             HuaweiAuthToken.findOne({ key: 'default' }).select('deviceName updatedAt').lean()
         ]);
@@ -342,6 +407,7 @@ class HealthRecorder {
 
         const hrLatest = pickLatest(latestHrSample, todaySummary?.heartRate);
         const spo2Latest = pickLatest(latestSpo2Sample, todaySummary?.spo2);
+        const stressLatest = pickLatest(latestStressSample, todaySummary?.stress);
 
         const device = tokenDoc?.deviceName || todaySummary?.device || latestHrSample?.device || latestSpo2Sample?.device || '';
 
@@ -365,6 +431,21 @@ class HealthRecorder {
                 avg: todaySummary?.spo2?.avg ?? null,
                 count: todaySummary?.spo2?.count ?? 0
             },
+            stress: {
+                value: stressLatest.value,
+                timestamp: stressLatest.timestamp,
+                max: todaySummary?.stress?.max ?? null,
+                min: todaySummary?.stress?.min ?? null,
+                avg: todaySummary?.stress?.avg ?? null,
+                count: todaySummary?.stress?.count ?? 0
+            },
+            steps: {
+                value: todaySummary?.steps?.total ?? null,
+                goal: todaySummary?.steps?.goal ?? null,
+                distanceMeters: todaySummary?.steps?.distanceMeters ?? null,
+                caloriesKcal: todaySummary?.steps?.caloriesKcal ?? null,
+                timestamp: todaySummary?.steps?.updatedAt ?? null
+            },
             sync: {
                 enabled: Boolean(syncMeta.enabled),
                 configured: Boolean(syncMeta.configured),
@@ -376,14 +457,15 @@ class HealthRecorder {
     }
 
     /**
-     * 获取某天的逐点与小时心率/血氧记录
+     * 获取某天的逐点与小时心率/血氧/压力/步数记录
      */
     async getDaily(dateInput, tzOffset = this.timezoneOffset) {
         const { dateStr, dayStartUtc } = this.getDayInfo(dateInput || new Date(), tzOffset);
 
-        const [hrSamples, spo2Samples, summaryDoc] = await Promise.all([
+        const [hrSamples, spo2Samples, stressSamples, summaryDoc] = await Promise.all([
             HealthSample.find({ metric: 'heart_rate', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
             HealthSample.find({ metric: 'spo2', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
+            HealthSample.find({ metric: 'stress', date: dayStartUtc }).sort({ timestamp: 1 }).lean(),
             HealthDailySummary.findOne({ date: dayStartUtc }).lean()
         ]);
 
@@ -400,9 +482,10 @@ class HealthRecorder {
             return sums.map((sum, idx) => (counts[idx] > 0 ? Math.round((sum / counts[idx]) * 10) / 10 : null));
         };
 
-        const computeStats = (samples, existing) => {
+        const computeStats = (samples, existing, includeResting = false) => {
             if (samples.length === 0) {
-                return existing || { latest: null, latestTime: null, max: null, min: null, avg: null, count: 0 };
+                const fallback = existing || { latest: null, latestTime: null, max: null, min: null, avg: null, count: 0 };
+                return includeResting ? { resting: null, ...fallback } : fallback;
             }
             let sum = 0;
             let min = Infinity;
@@ -414,20 +497,33 @@ class HealthRecorder {
             }
             const last = samples[samples.length - 1];
             const useExistingLatest = existing?.latestTime && new Date(existing.latestTime) > new Date(last.timestamp);
-            return {
+            const res = {
                 latest: useExistingLatest ? existing.latest : last.value,
                 latestTime: useExistingLatest ? existing.latestTime : last.timestamp,
-                resting: existing?.resting ?? null,
                 max: existing?.max != null ? Math.max(existing.max, max) : max,
                 min: existing?.min != null ? Math.min(existing.min, min) : min,
                 avg: Math.round((sum / samples.length) * 10) / 10,
                 count: samples.length
             };
+            if (includeResting) {
+                res.resting = existing?.resting ?? null;
+            }
+            return res;
         };
 
-        const hrSummary = computeStats(hrSamples, summaryDoc?.heartRate);
-        const spo2Summary = computeStats(spo2Samples, summaryDoc?.spo2);
-        delete spo2Summary.resting;
+        const hrSummary = computeStats(hrSamples, summaryDoc?.heartRate, true);
+        const spo2Summary = computeStats(spo2Samples, summaryDoc?.spo2, false);
+        const stressSummary = computeStats(stressSamples, summaryDoc?.stress, false);
+        const stepsSummary = {
+            total: summaryDoc?.steps?.total ?? null,
+            goal: summaryDoc?.steps?.goal ?? null,
+            distanceMeters: summaryDoc?.steps?.distanceMeters ?? null,
+            caloriesKcal: summaryDoc?.steps?.caloriesKcal ?? null,
+            updatedAt: summaryDoc?.steps?.updatedAt ?? null
+        };
+        const hourlySteps = Array.isArray(summaryDoc?.steps?.hourly) && summaryDoc.steps.hourly.length === 24
+            ? summaryDoc.steps.hourly
+            : Array(24).fill(0);
 
         return {
             date: dateStr,
@@ -435,7 +531,9 @@ class HealthRecorder {
             device: summaryDoc?.device || hrSamples[hrSamples.length - 1]?.device || '',
             summary: {
                 heartRate: hrSummary,
-                spo2: spo2Summary
+                spo2: spo2Summary,
+                stress: stressSummary,
+                steps: stepsSummary
             },
             heartRatePoints: hrSamples.map(s => ({
                 timestamp: s.timestamp,
@@ -447,9 +545,16 @@ class HealthRecorder {
                 time: this.formatLocalTime(s.timestamp, tzOffset),
                 value: s.value
             })),
+            stressPoints: stressSamples.map(s => ({
+                timestamp: s.timestamp,
+                time: this.formatLocalTime(s.timestamp, tzOffset),
+                value: s.value
+            })),
             hourlyLabels: Array.from({ length: 24 }, (_, i) => `${i}时`),
             hourlyHeartRate: buildHourly(hrSamples),
-            hourlySpo2: buildHourly(spo2Samples)
+            hourlySpo2: buildHourly(spo2Samples),
+            hourlyStress: buildHourly(stressSamples),
+            hourlySteps
         };
     }
 
@@ -471,16 +576,27 @@ class HealthRecorder {
         const hrAvgs = [];
         const hrRestings = [];
         const spo2Avgs = [];
+        const stressAvgs = [];
+        const stepTotals = [];
         let hrMax = null;
         let hrMin = null;
         let spo2Max = null;
         let spo2Min = null;
+        let stressMax = null;
+        let stressMin = null;
+        let stepsMax = null;
+        let stepsSum = 0;
+        let distanceSum = 0;
+        let caloriesSum = 0;
+        let lastGoal = null;
 
         const days = dates.map(dateStr => {
             const doc = byDate.get(dateStr);
             const [, m, d] = dateStr.split('-').map(Number);
             const hr = doc?.heartRate || {};
             const sp = doc?.spo2 || {};
+            const st = doc?.stress || {};
+            const step = doc?.steps || {};
 
             if (hr.avg != null) hrAvgs.push(hr.avg);
             if (hr.resting != null) hrRestings.push(hr.resting);
@@ -490,6 +606,19 @@ class HealthRecorder {
             if (sp.avg != null) spo2Avgs.push(sp.avg);
             if (sp.max != null) spo2Max = spo2Max === null ? sp.max : Math.max(spo2Max, sp.max);
             if (sp.min != null) spo2Min = spo2Min === null ? sp.min : Math.min(spo2Min, sp.min);
+
+            if (st.avg != null) stressAvgs.push(st.avg);
+            if (st.max != null) stressMax = stressMax === null ? st.max : Math.max(stressMax, st.max);
+            if (st.min != null) stressMin = stressMin === null ? st.min : Math.min(stressMin, st.min);
+
+            if (step.total != null) {
+                stepTotals.push(step.total);
+                stepsSum += step.total;
+                stepsMax = stepsMax === null ? step.total : Math.max(stepsMax, step.total);
+            }
+            if (step.distanceMeters != null) distanceSum += step.distanceMeters;
+            if (step.caloriesKcal != null) caloriesSum += step.caloriesKcal;
+            if (step.goal != null) lastGoal = step.goal;
 
             return {
                 date: dateStr,
@@ -508,6 +637,19 @@ class HealthRecorder {
                     min: sp.min ?? null,
                     latest: sp.latest ?? null,
                     count: sp.count ?? 0
+                },
+                stress: {
+                    avg: st.avg ?? null,
+                    max: st.max ?? null,
+                    min: st.min ?? null,
+                    latest: st.latest ?? null,
+                    count: st.count ?? 0
+                },
+                steps: {
+                    total: step.total ?? null,
+                    goal: step.goal ?? null,
+                    distanceMeters: step.distanceMeters ?? null,
+                    caloriesKcal: step.caloriesKcal ?? null
                 }
             };
         });
@@ -527,6 +669,19 @@ class HealthRecorder {
                     avg: mean(spo2Avgs),
                     max: spo2Max,
                     min: spo2Min
+                },
+                stress: {
+                    avg: mean(stressAvgs),
+                    max: stressMax,
+                    min: stressMin
+                },
+                steps: {
+                    total: stepTotals.length > 0 ? stepsSum : null,
+                    avg: stepTotals.length > 0 ? Math.round(stepsSum / stepTotals.length) : null,
+                    max: stepsMax,
+                    goal: lastGoal,
+                    distanceMeters: stepTotals.length > 0 ? Math.round(distanceSum) : null,
+                    caloriesKcal: stepTotals.length > 0 ? Math.round(caloriesSum * 10) / 10 : null
                 }
             },
             timezoneOffset: tzOffset
