@@ -24,8 +24,14 @@ app.use(bodyParser.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 // MongoDB连接
+let huaweiHealthSync = null;
 mongoose.connect(MONGODB_URI)
-    .then(() => console.log('成功连接到 MongoDB'))
+    .then(() => {
+        console.log('成功连接到 MongoDB');
+        if (huaweiHealthSync) {
+            huaweiHealthSync.start();
+        }
+    })
     .catch(err => console.error('MongoDB 连接错误:', err));
 
 module.exports.mongoose = mongoose;
@@ -37,12 +43,16 @@ module.exports.ADMIN_PASSWD = ADMIN_PASSWD;
 const StatsRecorder = require('./services/StatsRecorder');
 const StatsQuery = require('./services/StatsQuery');
 const AISummary = require('./services/AISummary');
+const { HealthRecorder } = require('./services/HealthRecorder');
+const HuaweiHealthSync = require('./services/HuaweiHealthSync');
 
 // 创建实例
 const statsRecorder = new StatsRecorder(parseInt(process.env.DEFAULT_TIMEZONE_OFFSET) || 8);
 const statsQuery = new StatsQuery(statsRecorder,{
     timezoneOffset: parseInt(process.env.DEFAULT_TIMEZONE_OFFSET) || 8
 });
+const healthRecorder = new HealthRecorder(parseInt(process.env.DEFAULT_TIMEZONE_OFFSET) || 8);
+huaweiHealthSync = new HuaweiHealthSync(healthRecorder);
 
 // 创建AI总结实例并配置
 const aiSummary = new AISummary(statsRecorder, statsQuery, {
@@ -73,6 +83,8 @@ const aiSummary = new AISummary(statsRecorder, statsQuery, {
 module.exports.statsRecorder = statsRecorder;
 module.exports.statsQuery = statsQuery;
 module.exports.aiSummary = aiSummary;
+module.exports.healthRecorder = healthRecorder;
+module.exports.huaweiHealthSync = huaweiHealthSync;
 
 // 启动AI定时任务
 aiSummary.start();
@@ -81,9 +93,11 @@ aiSummary.start();
 const apiRoutes = require('./routes/apiRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const eyeapiRoutes = require('./routes/EyeTime_Routes');
+const healthRoutes = require('./routes/healthRoutes');
 app.use('/admin', adminRoutes);
 app.use('/api', apiRoutes);
 app.use('/api', eyeapiRoutes);
+app.use('/api/health', healthRoutes);
 
 // 启动服务器
 app.listen(PORT, HOST, () => {
@@ -94,4 +108,5 @@ app.listen(PORT, HOST, () => {
     } else if (aiSummary.enabled && !aiSummary.aiConfig.apiKey) {
         console.log('[AI Summary]警告: AI_API_KEY 未配置，AI功能无法正常工作');
     }
+    console.log('[Huawei Health Sync]:', huaweiHealthSync.enabled ? `已启用 (每 ${huaweiHealthSync.intervalMinutes} 分钟, ${huaweiHealthSync.region})` : '已禁用');
 });

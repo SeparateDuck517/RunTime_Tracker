@@ -402,6 +402,7 @@ router.get('/pageConfig', (req, res) => {
             WEB_COMMENT: parseBoolean(process.env.WEB_COMMENT, true),
             WEB_AI_SUMMARY: parseBoolean(process.env.AI_SUMMARY_ENABLED, true),
             WEB_SUMMARY: parseBoolean(process.env.WEB_SUMMARY, true),
+            WEB_HEALTH: parseBoolean(process.env.WEB_HEALTH, true),
             GISCUS_REPO: process.env.GISCUS_REPO || '',
             GISCUS_REPOID: process.env.GISCUS_REPOID || '',
             GISCUS_CATEGORY: process.env.GISCUS_CATEGORY || '',
